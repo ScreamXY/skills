@@ -42,3 +42,8 @@ npm run upstream                         # which sources changed
 CI (`.github/workflows/check.yml`) runs `npm run check` on every push to `main` and every pull request.
 
 For bigger changes, also ask for a review with the `plugin-dev:skill-reviewer` and `plugin-dev:plugin-validator` agents.
+
+## Package installs
+
+- Only install package versions that are at least 7 days old. `.npmrc` sets `min-release-age=7` for npm.
+- Do not turn this off to get a fix faster. If no patched version is old enough yet, use an override to an older patched version, or wait.
