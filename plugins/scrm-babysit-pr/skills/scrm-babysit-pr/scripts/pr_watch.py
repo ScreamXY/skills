@@ -26,6 +26,12 @@ AI_MARKER = 'scrm-babysit-pr'
 PENDING = {'queued', 'in_progress', 'waiting', 'pending', 'requested', 'expected', 'running'}
 PASSED = {'success', 'approved', 'skipped', 'neutral', 'notapplicable'}
 MERGE_UNSETTLED = {'unknown', 'queued', 'notset'}
+# GitHub only: comments from anyone else are marked [outside].
+TRUSTED_ROLES = {'OWNER', 'MEMBER', 'COLLABORATOR'}
+TRUSTED_BOTS = {
+    'chatgpt-codex-connector', 'claude', 'coderabbitai', 'copilot-pull-request-reviewer',
+    'github-advanced-security', 'sonarqubecloud',
+}
 AZURE_VOTES = {10: 'approved', 5: 'approved with suggestions', 0: 'no vote', -5: 'waiting for author', -10: 'rejected'}
 AZURE_STATES = {'active': 'open', 'completed': 'merged', 'abandoned': 'closed'}
 MAX_FAILURES = 3
@@ -38,12 +44,12 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       state isDraft headRefOid mergeable
-      comments(last: 100) { nodes { databaseId author { login } body } }
-      reviews(last: 100) { nodes { databaseId author { login } state body } }
+      comments(last: 100) { nodes { databaseId ...who body } }
+      reviews(last: 100) { nodes { databaseId ...who state body } }
       reviewThreads(last: 100) {
         nodes {
           id isResolved path
-          comments(first: 100) { nodes { databaseId author { login } body } }
+          comments(first: 100) { nodes { databaseId ...who body } }
         }
       }
       commits(last: 1) {
@@ -62,6 +68,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
     }
   }
 }
+fragment who on Comment { author { __typename login } authorAssociation viewerDidAuthor }
 """
 
 
@@ -86,16 +93,37 @@ def parse_url(url: str) -> PR:
     sys.exit(f'Unsupported PR URL: {url}')
 
 
-def comment(author: str, where: str, body: str | None) -> dict[str, Any]:
+def comment(author: str, where: str, body: str | None, *, outside: bool, thread: str | None = None) -> dict[str, Any]:
     lines = (body or '').strip().splitlines()
     text = ' '.join((body or '').split())
     return {
         'author': author,
         'where': where,
+        'thread': thread,
         'text': text[:160] + ('...' if len(text) > 160 else ''),
         # Only the last line counts, so a human quote-reply of our comment is not tagged.
-        'ai': bool(lines) and AI_MARKER in lines[-1],
+        # Anyone can copy the marker, so it does not count in a comment from outside.
+        'ai': not outside and bool(lines) and AI_MARKER in lines[-1],
+        'outside': outside,
     }
+
+
+def login(node: dict[str, Any]) -> str:
+    return (node.get('author') or {}).get('login', 'ghost')
+
+
+def is_outside(node: dict[str, Any]) -> bool:
+    """True if the author has no known access to the repo and is not a review bot we know."""
+    author = node.get('author') or {}
+    if author.get('__typename') == 'Bot':
+        trusted = author['login'] in TRUSTED_BOTS
+    else:
+        trusted = node['authorAssociation'] in TRUSTED_ROLES
+    return not (trusted or node['viewerDidAuthor'])
+
+
+def github_comment(node: dict[str, Any], where: str, thread: str | None = None) -> dict[str, Any]:
+    return comment(login(node), where, node['body'], outside=is_outside(node), thread=thread)
 
 
 def github_page(pr: PR, cursor: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -137,21 +165,18 @@ def github_snapshot(pr: PR) -> Snapshot:
         check_nodes = check_nodes + contexts['nodes']
     checks, runs = github_checks(check_nodes)
 
-    def login(node: dict[str, Any]) -> str:
-        return (node.get('author') or {}).get('login', 'ghost')
-
     comments, threads, votes = {}, {}, {}
     for c in p['comments']['nodes']:
-        comments[f"c{c['databaseId']}"] = comment(login(c), 'conversation', c['body'])
+        comments[f"c{c['databaseId']}"] = github_comment(c, 'conversation')
     for r in p['reviews']['nodes']:
         if r['body']:
-            comments[f"r{r['databaseId']}"] = comment(login(r), f"review ({r['state'].lower()})", r['body'])
+            comments[f"r{r['databaseId']}"] = github_comment(r, f"review ({r['state'].lower()})")
         if r['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
             votes[login(r)] = r['state'].lower().replace('_', ' ')
     for t in p['reviewThreads']['nodes']:
         threads[t['id']] = 'resolved' if t['isResolved'] else 'open'
         for c in t['comments']['nodes']:
-            comments[f"t{c['databaseId']}"] = comment(login(c), f"{t['path']} (thread {t['id']})", c['body'])
+            comments[f"t{c['databaseId']}"] = github_comment(c, t['path'], t['id'])
 
     return {
         'state': p['state'].lower(),
@@ -196,7 +221,8 @@ def azure_snapshot(pr: PR) -> Snapshot:
         threads[str(t['id'])] = t.get('status') or 'unknown'
         for c in texts:
             author = (c.get('author') or {}).get('displayName', '?')
-            comments[f"{t['id']}.{c['id']}"] = comment(author, f"{path} (thread {t['id']})", c.get('content'))
+            comments[f"{t['id']}.{c['id']}"] = comment(
+                author, path, c.get('content'), outside=False, thread=str(t['id']))
 
     votes = {r['displayName']: AZURE_VOTES.get(r.get('vote', 0), str(r.get('vote'))) for r in info.get('reviewers', [])}
     merge = info.get('mergeStatus', 'unknown')
@@ -213,9 +239,23 @@ def azure_snapshot(pr: PR) -> Snapshot:
     }
 
 
+def signature(c: dict[str, Any]) -> str:
+    return c['author'] + (' [ai]' if c['ai'] else '') + (' [outside]' if c['outside'] else '')
+
+
+def thread_comments(tid: str, snap: Snapshot) -> list[dict[str, Any]]:
+    return [c for c in snap['comments'].values() if c['thread'] == tid]
+
+
+def thread_tag(tid: str, snap: Snapshot) -> str:
+    """Mark a thread in which only people from outside wrote. Our own replies do not count."""
+    others = [c for c in thread_comments(tid, snap) if not c['ai']]
+    return ' [outside]' if others and all(c['outside'] for c in others) else ''
+
+
 def format_comment(cid: str, c: dict[str, Any]) -> str:
-    tag = ' [ai]' if c['ai'] else ''
-    return f"COMMENT {cid} by {c['author']}{tag} on {c['where']}: {c['text']}"
+    thread = f" (thread {c['thread']})" if c['thread'] else ''
+    return f"COMMENT {cid} by {signature(c)} on {c['where']}{thread}: {c['text']}"
 
 
 def keep_known_merge(old: Snapshot, new: Snapshot) -> Snapshot:
@@ -240,7 +280,7 @@ def diff(old: Snapshot, new: Snapshot) -> list[str]:
     for tid, status in new['threads'].items():
         before = old['threads'].get(tid)
         if before and before != status:
-            events.append(f'THREAD {tid} {before} -> {status}')
+            events.append(f'THREAD {tid}{thread_tag(tid, new)} {before} -> {status}')
     for cid, c in new['comments'].items():
         if cid not in old['comments']:
             events.append(format_comment(cid, c))
@@ -265,13 +305,11 @@ def print_baseline(url: str, snap: Snapshot, deadline: float) -> None:
     open_threads = [tid for tid, s in snap['threads'].items() if s in ('open', 'active', 'pending')]
     print(f'OPEN THREADS {len(open_threads)}')
     for tid in open_threads:
-        last = [c for c in snap['comments'].values() if f'(thread {tid})' in c['where']][-1:]
-        for c in last:
-            path = c['where'].split(' (thread ')[0]
-            print(f"  thread {tid}: last by {c['author']}{' [ai]' if c['ai'] else ''} on {path}: {c['text']}")
+        for c in thread_comments(tid, snap)[-1:]:
+            print(f"  thread {tid}{thread_tag(tid, snap)}: last by {signature(c)} on {c['where']}: {c['text']}")
     # Conversation comments and review texts of GitHub have no thread.
     for cid, c in snap['comments'].items():
-        if '(thread ' not in c['where'] and not c['ai']:
+        if not c['thread'] and not c['ai']:
             print(format_comment(cid, c))
     if snap['votes']:
         print('VOTES ' + ', '.join(f'{who}: {vote}' for who, vote in snap['votes'].items()))
