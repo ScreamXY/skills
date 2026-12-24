@@ -6,7 +6,8 @@
     "validate": "node scripts/validate.mjs",
     "upstream": "node scripts/check-upstream.mjs",
     "format": "prettier --write .",
-    "check": "node scripts/validate.mjs && prettier --check ."
+    "test": "python3 -m unittest discover -s tests",
+    "check": "node scripts/validate.mjs && npm test && prettier --check ."
   },
   "devDependencies": {
     "prettier": "^3.6.2"

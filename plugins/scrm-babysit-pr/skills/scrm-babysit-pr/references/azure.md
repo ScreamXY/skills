@@ -5,6 +5,7 @@ Needs the `azure-devops` extension: `az extension add --name azure-devops`.
 From the PR URL `https://dev.azure.com/<organization>/<project>/_git/<repo>/pullrequest/<id>`:
 
 - `<org>` = `https://dev.azure.com/<organization>`
+- Old URLs look like `https://<organization>.visualstudio.com/<project>/_git/...`. Then `<org>` = `https://<organization>.visualstudio.com`
 - `<project>`, `<repo>`, `<id>` as in the URL (decode `%20` to a space, and quote the value)
 
 Several calls send a JSON body. Write it to a temp file and pass it with `--in-file <file>`.
@@ -13,7 +14,7 @@ Several calls send a JSON body. Write it to a temp file and pass it with `--in-f
 
 - Overview: `az repos pr show --id <id> --org <org> -o json`
 - Policies (builds, reviewers, comment rules): `az repos pr policy list --id <id> --org <org> -o table`
-- Threads:
+- Threads (for one thread, add `threadId=<thread-id>` to the route parameters):
 
   ```bash
   az devops invoke --area git --resource pullRequestThreads \

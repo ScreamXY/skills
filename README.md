@@ -74,6 +74,7 @@ plugins/
 upstream.json                       # source commit of each adapted skill
 scripts/validate.mjs                # checks the repo rules
 scripts/check-upstream.mjs          # checks if a source changed
+tests/                              # tests for the scripts inside the skills (Python 3)
 ```
 
 ## Sources and updates

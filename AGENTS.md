@@ -32,8 +32,10 @@ English is the owner's second language. Keep docs, skills, and messages in simpl
 
 ## Checks
 
+Run `npm ci` once in a new checkout or worktree. The checks need Prettier.
+
 ```bash
-npm run check                            # repo rules + formatting
+npm run check                            # repo rules + script tests + formatting
 claude plugin validate . --strict        # Claude Code marketplace
 claude plugin validate plugins/<name>    # one plugin
 npm run upstream                         # which sources changed

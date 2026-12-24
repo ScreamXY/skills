@@ -17,7 +17,7 @@ English is the user's second language. Use short sentences and common words. Avo
 
 1. **PR.** Take the URL from the request.
    - Only a number: GitHub `gh pr view <n> --json url -q .url`. Azure DevOps: `az repos pr show --id <n> --query repository.webUrl -o tsv`, then add `/pullrequest/<n>`.
-   - Nothing: use the PR of the current branch. GitHub `gh pr view --json url -q .url`. Azure DevOps: `az repos pr list --source-branch <branch> --query "[0].[pullRequestId, repository.webUrl]" -o tsv`, then build the URL the same way.
+   - Nothing: use the PR of the current branch. GitHub `gh pr view --json url -q .url`. Azure DevOps: `az repos pr list --source-branch <branch> --query "[0].pullRequestId" -o tsv`, then use this number as `<n>` above.
 2. **Time.** Take the duration from the request. Default: 1 hour. Say which one you use.
 3. **Network (Codex).** The Codex sandbox blocks network access by default. The watcher, `gh`, `az`, and `git push` need it. Ask for it before the first call.
 4. **Login.** GitHub: `gh auth status`. Azure DevOps: `az repos pr show --id <id> --org <org>` (needs the `azure-devops` extension). If it fails, stop and ask the user to log in.
@@ -29,7 +29,7 @@ English is the user's second language. Use short sentences and common words. Avo
    python3 <skill-dir>/scripts/pr_watch.py <pr-url> --reset --minutes <minutes>
    ```
 
-8. **Existing work.** Handle the open threads and failed checks from the summary first (see below). If there are many, ask the user first.
+8. **Existing work.** Handle the open threads and failed checks from the summary first (see below). If there are many, ask the user first. Skip threads whose last comment is `[ai]`: you already answered them. If the summary says `merge=conflicting`, handle it like the `MERGE` event. The `COMMENT` lines are GitHub comments without a thread. Handle the ones that nobody answered yet.
 9. **Draft PR.** Some bots and pipelines skip drafts. Ask if the user wants to trigger them (commands file). Never mark the PR as ready yourself.
 10. Tell the user what you watch and when the watch ends.
 
@@ -37,10 +37,10 @@ English is the user's second language. Use short sentences and common words. Avo
 
 Run the watcher again. It checks right away, then every 60 seconds. It exits as soon as something changes and prints one line per change. The end time is saved, so don't pass `--reset` or `--minutes` in the loop.
 
-- **Claude Code:** `python3 <skill-dir>/scripts/pr_watch.py <pr-url>` in the background (Bash with `run_in_background`). You get a message when it exits. Don't poll in the foreground.
+- **Claude Code:** `python3 <skill-dir>/scripts/pr_watch.py <pr-url>` in the background (Bash with `run_in_background`). You get a message when it exits. Don't poll in the foreground. Set `timeout` to 7200000 (2 hours, the maximum; the default is only 30 minutes). The watcher stops by itself at the end time. If the limit stops it, run it again: the state is saved.
 - **Codex and other tools:** `python3 <skill-dir>/scripts/pr_watch.py <pr-url> --max-wait 9` in the foreground, with a 10-minute command timeout. `NO CHANGE` means: run it again.
 
-Handle the events, then run the watcher again. Stop at `DEADLINE` or `DONE`. To change the end time, add `--minutes N` once: the watch then ends N minutes from now.
+Handle the events, then run the watcher again. Stop at `DEADLINE` or `DONE`. To change the end time, stop the running watcher, then start it once with `--minutes N`: the watch then ends N minutes from now. Never run two watchers for the same PR.
 
 | Event                                                                                                            | Action                                                                                                                                                                                                                                                   |
 | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -56,7 +56,7 @@ Handle the events, then run the watcher again. Stop at `DEADLINE` or `DONE`. To 
 
 ## Handle a review finding
 
-1. Read the comment and the code it points to, in its current version. The code may have changed since the comment.
+1. Read the full comment (commands file): the watcher prints only the start. Read the code it points to, in its current version. The code may have changed since the comment.
 2. Decide: still valid, already fixed, wrong, or no action needed (thanks, status updates, summaries). Don't reply to comments that need no action. This avoids reply loops with bots.
 3. If valid: make the smallest fix. Run the project's checks for the changed code (lint, tests, types). Commit with a clear message and push.
 4. Reply in the thread: what you changed (with the commit sha), or why no change is needed.

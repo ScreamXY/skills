@@ -9,6 +9,8 @@ something changes, the PR is closed, the deadline passes, or --max-wait minutes 
 The state file lives in the OS temp directory and is updated on every poll.
 """
 
+from __future__ import annotations  # keeps Python 3.9 working (python3 of macOS)
+
 import argparse
 import json
 import subprocess
@@ -23,6 +25,7 @@ from typing import Any
 AI_MARKER = 'scrm-babysit-pr'
 PENDING = {'queued', 'in_progress', 'waiting', 'pending', 'requested', 'expected', 'running'}
 PASSED = {'success', 'approved', 'skipped', 'neutral', 'notapplicable'}
+MERGE_UNSETTLED = {'unknown', 'queued', 'notset'}
 AZURE_VOTES = {10: 'approved', 5: 'approved with suggestions', 0: 'no vote', -5: 'waiting for author', -10: 'rejected'}
 AZURE_STATES = {'active': 'open', 'completed': 'merged', 'abandoned': 'closed'}
 MAX_FAILURES = 3
@@ -31,7 +34,7 @@ PR = dict[str, Any]
 Snapshot = dict[str, Any]
 
 GITHUB_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
+query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       state isDraft headRefOid mergeable
@@ -44,11 +47,17 @@ query($owner: String!, $repo: String!, $number: Int!) {
         }
       }
       commits(last: 1) {
-        nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
-          __typename
-          ... on CheckRun { name status conclusion }
-          ... on StatusContext { context state }
-        } } } } }
+        nodes { commit { statusCheckRollup { contexts(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            __typename
+            ... on CheckRun {
+              id name status conclusion startedAt
+              checkSuite { workflowRun { event workflow { name } } }
+            }
+            ... on StatusContext { id context state }
+          }
+        } } } }
       }
     }
   }
@@ -89,17 +98,49 @@ def comment(author: str, where: str, body: str | None) -> dict[str, Any]:
     }
 
 
-def github_snapshot(pr: PR) -> Snapshot:
+def github_page(pr: PR, cursor: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the pull request and one page of its checks."""
     data = run_json([
         'gh', 'api', 'graphql', '-f', f'query={GITHUB_QUERY}',
         '-f', f"owner={pr['owner']}", '-f', f"repo={pr['repo']}", '-F', f"number={pr['number']}",
-    ])
+    ] + (['-f', f'cursor={cursor}'] if cursor else []))
     p = data['data']['repository']['pullRequest']
+    commits = p['commits']['nodes']
+    rollup = (commits[0]['commit']['statusCheckRollup'] if commits else None) or {}
+    return p, rollup.get('contexts') or {'nodes': [], 'pageInfo': {'hasNextPage': False}}
+
+
+def github_checks(nodes: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return the result and the run id of each check. Names look like in the GitHub UI: 'CI / build (push)'."""
+    checks, runs = {}, {}
+    # GitHub also lists replaced runs. The newest run wins. Not started yet = newest, cancelled before start = oldest.
+    for node in sorted(nodes, key=lambda n: n.get('startedAt') or ('' if n.get('status') == 'COMPLETED' else '~')):
+        if node['__typename'] == 'CheckRun':
+            run = (node['checkSuite'] or {}).get('workflowRun')
+            name = f"{run['workflow']['name']} / {node['name']} ({run['event']})" if run else node['name']
+            status = node['conclusion'] if node['status'] == 'COMPLETED' else node['status']
+            checks[name] = (status or 'unknown').lower()
+        else:
+            name = node['context']
+            checks[name] = node['state'].lower()
+        runs[name] = node['id']
+    return checks, runs
+
+
+def github_snapshot(pr: PR) -> Snapshot:
+    p, contexts = github_page(pr, None)
+    check_nodes = contexts['nodes']
+    while contexts['pageInfo']['hasNextPage']:
+        next_p, contexts = github_page(pr, contexts['pageInfo']['endCursor'])
+        if next_p['headRefOid'] != p['headRefOid']:
+            raise RuntimeError('the PR got a new commit while its checks were read')
+        check_nodes = check_nodes + contexts['nodes']
+    checks, runs = github_checks(check_nodes)
 
     def login(node: dict[str, Any]) -> str:
         return (node.get('author') or {}).get('login', 'ghost')
 
-    comments, threads, votes, checks = {}, {}, {}, {}
+    comments, threads, votes = {}, {}, {}
     for c in p['comments']['nodes']:
         comments[f"c{c['databaseId']}"] = comment(login(c), 'conversation', c['body'])
     for r in p['reviews']['nodes']:
@@ -112,21 +153,13 @@ def github_snapshot(pr: PR) -> Snapshot:
         for c in t['comments']['nodes']:
             comments[f"t{c['databaseId']}"] = comment(login(c), f"{t['path']} (thread {t['id']})", c['body'])
 
-    commits = p['commits']['nodes']
-    rollup = (commits[0]['commit']['statusCheckRollup'] if commits else None) or {}
-    for node in rollup.get('contexts', {}).get('nodes', []):
-        if node['__typename'] == 'CheckRun':
-            status = node['conclusion'] if node['status'] == 'COMPLETED' else node['status']
-            checks[node['name']] = (status or 'unknown').lower()
-        else:
-            checks[node['context']] = node['state'].lower()
-
     return {
         'state': p['state'].lower(),
         'draft': p['isDraft'],
         'head': p['headRefOid'],
         'merge': p['mergeable'].lower(),
         'checks': checks,
+        'runs': runs,
         'threads': threads,
         'comments': comments,
         'votes': votes,
@@ -145,13 +178,14 @@ def azure_snapshot(pr: PR) -> Snapshot:
         '--api-version', '7.1',
     ] + base)
 
-    checks = {}
+    checks, runs = {}, {}
     for policy in policies:
         config = policy.get('configuration') or {}
         name = (config.get('settings') or {}).get('displayName') or (config.get('type') or {}).get('displayName', '?')
         if name in checks:
             name = f"{name} ({policy.get('evaluationId', '?')[:8]})"
         checks[name] = policy.get('status', 'unknown').lower()
+        runs[name] = (policy.get('context') or {}).get('buildId')
 
     comments, threads = {}, {}
     for t in raw_threads.get('value', []):
@@ -172,6 +206,7 @@ def azure_snapshot(pr: PR) -> Snapshot:
         'head': info['lastMergeSourceCommit']['commitId'],
         'merge': 'conflicting' if merge == 'conflicts' else merge.lower(),
         'checks': checks,
+        'runs': runs,
         'threads': threads,
         'comments': comments,
         'votes': votes,
@@ -181,6 +216,11 @@ def azure_snapshot(pr: PR) -> Snapshot:
 def format_comment(cid: str, c: dict[str, Any]) -> str:
     tag = ' [ai]' if c['ai'] else ''
     return f"COMMENT {cid} by {c['author']}{tag} on {c['where']}: {c['text']}"
+
+
+def keep_known_merge(old: Snapshot, new: Snapshot) -> Snapshot:
+    """Keep the last known merge state while the platform calculates a new one."""
+    return {**new, 'merge': old['merge']} if new['merge'] in MERGE_UNSETTLED else new
 
 
 def diff(old: Snapshot, new: Snapshot) -> list[str]:
@@ -193,7 +233,9 @@ def diff(old: Snapshot, new: Snapshot) -> list[str]:
         events.append(f"MERGE {old['merge']} -> {new['merge']}")
     for name, status in new['checks'].items():
         before = old['checks'].get(name, 'new')
-        if before != status and status not in PENDING:
+        # A new run (new commit or re-run) with the same bad result is a new failure.
+        failed_again = status not in PASSED and old['runs'].get(name) != new['runs'][name]
+        if (before != status or failed_again) and status not in PENDING:
             events.append(f"CHECK '{name}' {before} -> {status}")
     for tid, status in new['threads'].items():
         before = old['threads'].get(tid)
@@ -227,6 +269,10 @@ def print_baseline(url: str, snap: Snapshot, deadline: float) -> None:
         for c in last:
             path = c['where'].split(' (thread ')[0]
             print(f"  thread {tid}: last by {c['author']}{' [ai]' if c['ai'] else ''} on {path}: {c['text']}")
+    # Conversation comments and review texts of GitHub have no thread.
+    for cid, c in snap['comments'].items():
+        if '(thread ' not in c['where'] and not c['ai']:
+            print(format_comment(cid, c))
     if snap['votes']:
         print('VOTES ' + ', '.join(f'{who}: {vote}' for who, vote in snap['votes'].items()))
     print(f'WATCHING until {clock(deadline)}')
@@ -273,10 +319,10 @@ def main() -> None:
 
     saved = json.loads(state_file.read_text())
     deadline = time.time() + args.minutes * 60 if args.minutes else saved['deadline']
-    previous = saved['snapshot']
+    previous = {'runs': {}, **saved['snapshot']}  # state files of version 1.0.1 have no runs
     started = time.time()
     while True:
-        current = poll(take, pr)
+        current = keep_known_merge(previous, poll(take, pr))
         events = diff(previous, current)
         save(current, deadline)
         previous = current
