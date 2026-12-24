@@ -43,7 +43,7 @@ GITHUB_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      state isDraft headRefOid mergeable
+      state isDraft headRefOid mergeable ...who
       comments(last: 100) { pageInfo { hasPreviousPage } nodes { databaseId ...who body } }
       reviews(last: 100) { pageInfo { hasPreviousPage } nodes { databaseId ...who state body } }
       reviewThreads(last: 100) {
@@ -138,10 +138,11 @@ def github_comment(node: dict[str, Any], where: str, thread: str | None = None) 
 
 
 def strangers_wrote(p: dict[str, Any]) -> bool:
-    """True if a person from outside wrote on the PR, or if we cannot see all comments."""
+    """True if a person from outside opened the PR or wrote on it, or if we cannot see all comments."""
     lists = [p['comments'], p['reviews'], *(t['comments'] for t in p['reviewThreads']['nodes'])]
     cut_off = any(any(part['pageInfo'].values()) for part in (*lists, p['reviewThreads']))
-    return cut_off or any(is_outside(node) and not is_bot(node) for part in lists for node in part['nodes'])
+    nodes = [p, *(node for part in lists for node in part['nodes'])]
+    return cut_off or any(is_outside(node) and not is_bot(node) for node in nodes)
 
 
 def github_page(pr: PR, cursor: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -289,7 +290,10 @@ def distrust_bots(new: Snapshot, strangers_before: bool = False) -> Snapshot:
     This stays true after the person deletes the comment.
     """
     strangers = new['strangers'] or strangers_before
-    comments = {cid: {**c, 'outside': True} if strangers and c['bot'] else c for cid, c in new['comments'].items()}
+    comments = {
+        cid: {**c, 'outside': True, 'ai': False} if strangers and c['bot'] else c
+        for cid, c in new['comments'].items()
+    }
     return {**new, 'strangers': strangers, 'comments': comments}
 
 
