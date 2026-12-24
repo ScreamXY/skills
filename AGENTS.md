@@ -27,7 +27,7 @@ English is the owner's second language. Keep docs, skills, and messages in simpl
 1. Create `plugins/scrm-<name>/skills/scrm-<name>/SKILL.md` and `agents/openai.yaml` (copy an existing skill as a template).
 2. Create `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json` in `plugins/scrm-<name>/`. The Codex one also needs `"skills": "./skills/"` and an `interface` block.
 3. Add the plugin to `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`.
-4. Add it to `upstream.json` (`[]` if it has no source) and to the README skills table.
+4. Add it to `upstream.json` (`[]` if it has no source) and to the README: the skills table and both "all skills" install loops.
 5. Run the checks below.
 
 ## Checks

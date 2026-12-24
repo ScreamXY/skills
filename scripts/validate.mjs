@@ -37,6 +37,8 @@ const claudeMarket = readJson('.claude-plugin/marketplace.json');
 const codexMarket = readJson('.agents/plugins/marketplace.json');
 const upstream = readJson('upstream.json');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
+const installLoops = [...readme.matchAll(/^for s in (.+?);/gm)].map(([, names]) => names.split(' '));
+check(installLoops.length === 2, `README: expected 2 "all skills" install loops, found ${installLoops.length}`);
 const plugins = readdirSync(join(root, 'plugins')).filter((name) => !name.startsWith('.'));
 
 for (const name of plugins) {
@@ -107,6 +109,13 @@ for (const name of plugins) {
 
 for (const entry of [...claudeMarket.plugins, ...codexMarket.plugins]) {
   check(plugins.includes(entry.name), `marketplace lists unknown plugin ${entry.name}`);
+}
+const shortNames = plugins.map((name) => name.replace('scrm-', '')).sort();
+for (const names of installLoops) {
+  check(
+    names.sort().join(' ') === shortNames.join(' '),
+    `README: each "all skills" install loop must list exactly: ${shortNames.join(' ')}`,
+  );
 }
 for (const name of Object.keys(upstream)) {
   check(plugins.includes(name), `upstream.json lists unknown plugin ${name}`);
