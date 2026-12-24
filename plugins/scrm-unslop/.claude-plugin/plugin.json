@@ -1,6 +1,6 @@
 {
   "name": "scrm-unslop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Remove AI writing patterns from a text and rewrite it in plain, direct English.",
   "author": {
     "name": "ScreamXY",

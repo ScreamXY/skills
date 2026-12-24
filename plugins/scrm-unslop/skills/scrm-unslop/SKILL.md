@@ -40,7 +40,7 @@ The text or file the user names. If they name nothing, use your own last message
 ### Style
 
 - **Em dash overuse.** Avoid em dashes entirely. Use periods or commas only (no parentheses, no en dashes, no hyphen-as-dash). If a thought needs separation, end the sentence or use a comma.
-- **Colon overuse.** Colons are fine before a list or an example, not as mid-sentence connectors. "If you're coming from traditional automation: instead of registering event handlers, you describe conditions" becomes "Describing when the scheduler should fire works best as plain English."
+- **Colon overuse.** Colons are fine before a list or an example, not as mid-sentence connectors. "If you're coming from traditional automation: instead of registering event handlers, you describe conditions" becomes "If you come from traditional automation, you describe conditions instead of registering event handlers."
 - **Boldface overuse.** Don't bold every proper noun or acronym.
 - **Inline-header lists.** The tell is a bold label and colon that restates the line: "**Performance:** Performance improved...". Convert those to prose. A bold lead-in that ends in a period, names the item, and adds new detail ("**Schema in TypeScript.** Tables live in one file.") is fine.
 - **Title case headings.** Use sentence case.
