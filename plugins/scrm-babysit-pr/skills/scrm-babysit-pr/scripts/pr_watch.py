@@ -44,12 +44,13 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       state isDraft headRefOid mergeable
-      comments(last: 100) { nodes { databaseId ...who body } }
-      reviews(last: 100) { nodes { databaseId ...who state body } }
+      comments(last: 100) { pageInfo { hasPreviousPage } nodes { databaseId ...who body } }
+      reviews(last: 100) { pageInfo { hasPreviousPage } nodes { databaseId ...who state body } }
       reviewThreads(last: 100) {
+        pageInfo { hasPreviousPage }
         nodes {
           id isResolved path
-          comments(first: 100) { nodes { databaseId ...who body } }
+          comments(first: 100) { pageInfo { hasNextPage } nodes { databaseId ...who body } }
         }
       }
       commits(last: 1) {
@@ -98,7 +99,8 @@ def one_line(text: str) -> str:
     return ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in text).split())
 
 
-def comment(author: str, where: str, body: str | None, *, outside: bool, thread: str | None = None) -> dict[str, Any]:
+def comment(author: str, where: str, body: str | None, *, outside: bool, bot: bool = False,
+            thread: str | None = None) -> dict[str, Any]:
     lines = (body or '').strip().splitlines()
     text = ' '.join((body or '').split())
     return {
@@ -110,6 +112,7 @@ def comment(author: str, where: str, body: str | None, *, outside: bool, thread:
         # Anyone can copy the marker, so it does not count in a comment from outside.
         'ai': not outside and bool(lines) and AI_MARKER in lines[-1],
         'outside': outside,
+        'bot': bot,
     }
 
 
@@ -130,15 +133,15 @@ def is_outside(node: dict[str, Any]) -> bool:
     return not (trusted or node['viewerDidAuthor'])
 
 
-def github_comments(nodes: list[dict[str, Any]], where: str, thread: str | None = None) -> list[dict[str, Any]]:
-    """Convert the comments of one conversation, oldest first."""
-    result, outside_wrote = [], False
-    for node in nodes:
-        # A bot can repeat what a person from outside asked it, so its later comments are not trusted either.
-        outside = is_outside(node) or (outside_wrote and is_bot(node))
-        outside_wrote = outside_wrote or (outside and not is_bot(node))
-        result.append(comment(login(node), where, node['body'], outside=outside, thread=thread))
-    return result
+def github_comment(node: dict[str, Any], where: str, thread: str | None = None) -> dict[str, Any]:
+    return comment(login(node), where, node['body'], outside=is_outside(node), bot=is_bot(node), thread=thread)
+
+
+def strangers_wrote(p: dict[str, Any]) -> bool:
+    """True if a person from outside wrote on the PR, or if we cannot see all comments."""
+    lists = [p['comments'], p['reviews'], *(t['comments'] for t in p['reviewThreads']['nodes'])]
+    cut_off = any(any(part['pageInfo'].values()) for part in (*lists, p['reviewThreads']))
+    return cut_off or any(is_outside(node) and not is_bot(node) for part in lists for node in part['nodes'])
 
 
 def github_page(pr: PR, cursor: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -181,17 +184,17 @@ def github_snapshot(pr: PR) -> Snapshot:
     checks, runs = github_checks(check_nodes)
 
     comments, threads, votes = {}, {}, {}
-    talk = p['comments']['nodes']
-    comments.update(zip((f"c{c['databaseId']}" for c in talk), github_comments(talk, 'conversation')))
+    for c in p['comments']['nodes']:
+        comments[f"c{c['databaseId']}"] = github_comment(c, 'conversation')
     for r in p['reviews']['nodes']:
         if r['body']:
-            comments[f"r{r['databaseId']}"] = github_comments([r], f"review ({r['state'].lower()})")[0]
+            comments[f"r{r['databaseId']}"] = github_comment(r, f"review ({r['state'].lower()})")
         if r['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
             votes[login(r)] = r['state'].lower().replace('_', ' ')
     for t in p['reviewThreads']['nodes']:
         threads[t['id']] = 'resolved' if t['isResolved'] else 'open'
-        talk = t['comments']['nodes']
-        comments.update(zip((f"t{c['databaseId']}" for c in talk), github_comments(talk, t['path'], t['id'])))
+        for c in t['comments']['nodes']:
+            comments[f"t{c['databaseId']}"] = github_comment(c, t['path'], t['id'])
 
     return {
         'state': p['state'].lower(),
@@ -201,6 +204,7 @@ def github_snapshot(pr: PR) -> Snapshot:
         'checks': checks,
         'runs': runs,
         'threads': threads,
+        'strangers': strangers_wrote(p),
         'comments': comments,
         'votes': votes,
     }
@@ -249,6 +253,7 @@ def azure_snapshot(pr: PR) -> Snapshot:
         'checks': checks,
         'runs': runs,
         'threads': threads,
+        'strangers': False,
         'comments': comments,
         'votes': votes,
     }
@@ -276,6 +281,16 @@ def format_comment(cid: str, c: dict[str, Any]) -> str:
 def keep_known_merge(old: Snapshot, new: Snapshot) -> Snapshot:
     """Keep the last known merge state while the platform calculates a new one."""
     return {**new, 'merge': old['merge']} if new['merge'] in MERGE_UNSETTLED else new
+
+
+def distrust_bots(new: Snapshot, strangers_before: bool = False) -> Snapshot:
+    """A bot can repeat what a person from outside asked it. Once such a person wrote, no bot is trusted.
+
+    This stays true after the person deletes the comment.
+    """
+    strangers = new['strangers'] or strangers_before
+    comments = {cid: {**c, 'outside': True} if strangers and c['bot'] else c for cid, c in new['comments'].items()}
+    return {**new, 'strangers': strangers, 'comments': comments}
 
 
 def diff(old: Snapshot, new: Snapshot) -> list[str]:
@@ -365,17 +380,17 @@ def main() -> None:
 
     if not state_file.exists():
         deadline = time.time() + (args.minutes or 60) * 60
-        snap = poll(take, pr)
+        snap = distrust_bots(poll(take, pr))
         save(snap, deadline)
         print_baseline(args.url, snap, deadline)
         return
 
     saved = json.loads(state_file.read_text())
     deadline = time.time() + args.minutes * 60 if args.minutes else saved['deadline']
-    previous = {'runs': {}, **saved['snapshot']}  # state files of version 1.0.1 have no runs
+    previous = {'runs': {}, 'strangers': False, **saved['snapshot']}  # older state files miss these
     started = time.time()
     while True:
-        current = keep_known_merge(previous, poll(take, pr))
+        current = keep_known_merge(previous, distrust_bots(poll(take, pr), previous['strangers']))
         events = diff(previous, current)
         save(current, deadline)
         previous = current
