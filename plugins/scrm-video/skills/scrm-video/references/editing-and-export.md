@@ -48,9 +48,11 @@ Cut important beats and action together without forcing every shot to the same d
 
 Check whether the camera recorded GPS before promising an overlay. Inspect fix quality, gaps, accuracy indicators, timestamps, and the selected excerpt. Align the data with the source clip and its speed changes. Skip unusable data and report why.
 
-Label camera speed as camera speed: a following camera's speed is not automatically the child's speed. Show original measured speed on slow-motion replay and label the replay speed. Do not infer values that the recording cannot support. For public exports, prefer a simple relative route without coordinates or location labels, and strip embedded GPS metadata.
+Label camera speed as camera speed: a following camera's speed is not automatically the child's speed. Show original measured speed on slow-motion replay and label the replay speed. Do not infer values that the recording cannot support. For public exports, prefer a simple relative route without coordinates or location labels.
 
 ## Final checks
+
+Strip embedded location metadata from every public export, also when the film shows no GPS graphics. Do this before the checks below, and check the finished file for it.
 
 Decode the complete exports. Check video and audio durations, expected frames, aspect ratio, color metadata, and output streams. Inspect every transition for bad endpoints, flashes, black frames, or broken scale. Sample source sound alignment around slowed clips and scene changes. Review the finished opening and ending after all changes.
 
