@@ -93,6 +93,11 @@ def parse_url(url: str) -> PR:
     sys.exit(f'Unsupported PR URL: {url}')
 
 
+def one_line(text: str) -> str:
+    """File, check and user names come from outside. A line break in them must not look like a new event."""
+    return ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in text).split())
+
+
 def comment(author: str, where: str, body: str | None, *, outside: bool, thread: str | None = None) -> dict[str, Any]:
     lines = (body or '').strip().splitlines()
     text = ' '.join((body or '').split())
@@ -112,18 +117,28 @@ def login(node: dict[str, Any]) -> str:
     return (node.get('author') or {}).get('login', 'ghost')
 
 
+def is_bot(node: dict[str, Any]) -> bool:
+    return (node.get('author') or {}).get('__typename') == 'Bot'
+
+
 def is_outside(node: dict[str, Any]) -> bool:
     """True if the author has no known access to the repo and is not a review bot we know."""
-    author = node.get('author') or {}
-    if author.get('__typename') == 'Bot':
-        trusted = author['login'] in TRUSTED_BOTS
+    if is_bot(node):
+        trusted = login(node) in TRUSTED_BOTS
     else:
         trusted = node['authorAssociation'] in TRUSTED_ROLES
     return not (trusted or node['viewerDidAuthor'])
 
 
-def github_comment(node: dict[str, Any], where: str, thread: str | None = None) -> dict[str, Any]:
-    return comment(login(node), where, node['body'], outside=is_outside(node), thread=thread)
+def github_comments(nodes: list[dict[str, Any]], where: str, thread: str | None = None) -> list[dict[str, Any]]:
+    """Convert the comments of one conversation, oldest first."""
+    result, outside_wrote = [], False
+    for node in nodes:
+        # A bot can repeat what a person from outside asked it, so its later comments are not trusted either.
+        outside = is_outside(node) or (outside_wrote and is_bot(node))
+        outside_wrote = outside_wrote or (outside and not is_bot(node))
+        result.append(comment(login(node), where, node['body'], outside=outside, thread=thread))
+    return result
 
 
 def github_page(pr: PR, cursor: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -166,17 +181,17 @@ def github_snapshot(pr: PR) -> Snapshot:
     checks, runs = github_checks(check_nodes)
 
     comments, threads, votes = {}, {}, {}
-    for c in p['comments']['nodes']:
-        comments[f"c{c['databaseId']}"] = github_comment(c, 'conversation')
+    talk = p['comments']['nodes']
+    comments.update(zip((f"c{c['databaseId']}" for c in talk), github_comments(talk, 'conversation')))
     for r in p['reviews']['nodes']:
         if r['body']:
-            comments[f"r{r['databaseId']}"] = github_comment(r, f"review ({r['state'].lower()})")
+            comments[f"r{r['databaseId']}"] = github_comments([r], f"review ({r['state'].lower()})")[0]
         if r['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
             votes[login(r)] = r['state'].lower().replace('_', ' ')
     for t in p['reviewThreads']['nodes']:
         threads[t['id']] = 'resolved' if t['isResolved'] else 'open'
-        for c in t['comments']['nodes']:
-            comments[f"t{c['databaseId']}"] = github_comment(c, t['path'], t['id'])
+        talk = t['comments']['nodes']
+        comments.update(zip((f"t{c['databaseId']}" for c in talk), github_comments(talk, t['path'], t['id'])))
 
     return {
         'state': p['state'].lower(),
@@ -289,7 +304,7 @@ def diff(old: Snapshot, new: Snapshot) -> list[str]:
             events.append(f'VOTE {who} -> {vote}')
     if old['state'] != new['state']:
         events.append(f"PR {old['state']} -> {new['state']}")
-    return events
+    return [one_line(event) for event in events]
 
 
 def clock(timestamp: float) -> str:
@@ -301,18 +316,18 @@ def print_baseline(url: str, snap: Snapshot, deadline: float) -> None:
     print(f"state={snap['state']} draft={str(snap['draft']).lower()} head={snap['head'][:8]} merge={snap['merge']}")
     failing = [f"'{n}' {s}" for n, s in snap['checks'].items() if s not in PENDING | PASSED]
     pending = [n for n, s in snap['checks'].items() if s in PENDING]
-    print(f"CHECKS {len(snap['checks'])} total, {len(pending)} pending, failing: {', '.join(failing) or 'none'}")
+    print(one_line(f"CHECKS {len(snap['checks'])} total, {len(pending)} pending, failing: {', '.join(failing) or 'none'}"))
     open_threads = [tid for tid, s in snap['threads'].items() if s in ('open', 'active', 'pending')]
     print(f'OPEN THREADS {len(open_threads)}')
     for tid in open_threads:
         for c in thread_comments(tid, snap)[-1:]:
-            print(f"  thread {tid}{thread_tag(tid, snap)}: last by {signature(c)} on {c['where']}: {c['text']}")
+            print('  ' + one_line(f"thread {tid}{thread_tag(tid, snap)}: last by {signature(c)} on {c['where']}: {c['text']}"))
     # Conversation comments and review texts of GitHub have no thread.
     for cid, c in snap['comments'].items():
         if not c['thread'] and not c['ai']:
-            print(format_comment(cid, c))
+            print(one_line(format_comment(cid, c)))
     if snap['votes']:
-        print('VOTES ' + ', '.join(f'{who}: {vote}' for who, vote in snap['votes'].items()))
+        print(one_line('VOTES ' + ', '.join(f'{who}: {vote}' for who, vote in snap['votes'].items())))
     print(f'WATCHING until {clock(deadline)}')
 
 
